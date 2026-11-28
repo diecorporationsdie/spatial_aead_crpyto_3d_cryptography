@@ -1,3 +1,5 @@
+# README.md
+
 # spatial-aead
 
 > Прототип гибридного протокола аутентифицированного шифрования
@@ -8,86 +10,53 @@
 
 ## Суть проекта
 
-1. Стороны выполняют **X25519 Diffie-Hellman**.
-2. Из общего секрета через **HKDF-SHA256** детерминированно генерируется
-   матрица `8×8×8 = 512` ячеек, каждая ячейка — 32-байтный ключ ChaCha20Poly1305,
-   стартовые координаты `(x, y, z)` и seed для вычисления скрытой позиции.
+1. Стороны выполняют **X25519 Diffie-Hellman** (опционально — с pinning пира).
+2. Из общего секрета через **HKDF-SHA256** выводится master-ключ, из которого
+   **keystream ChaCha20** детерминированно разворачивает матрицу
+   `8×8×8 = 512` ячеек по 32 байта. Отдельные HKDF-домены дают
+   стартовые координаты `(x, y, z)` и seed для скрытой позиции.
 3. На каждое сообщение:
-   * берётся ключ из текущей ячейки матрицы;
-   * генерируется байт следующего шага (направление = `b % 6`);
-   * байт прячется в padding по позиции, вычисляемой из seed + счётчика;
-   * всё шифруется **ChaCha20Poly1305**;
-   * координаты сдвигаются по одной из 6 осей (Up/Down/Left/Right/Forward/Backward)
-     по модулю `N` (циклично).
-4. Получатель расшифровывает пакет ключом из своей ячейки, извлекает скрытый байт,
-   сдвигает координаты — состояния остаются синхронизированными.
+   * берётся ключ из текущей ячейки;
+   * генерируется случайный `offset_byte` (0..255);
+   * байт прячется в padding фиксированного 256-байтного plaintext
+     по позиции `h = SHA256(hidden_seed ‖ seq ‖ len)`;
+   * plaintext шифруется **ChaCha20Poly1305** (AAD = seq);
+   * координаты сдвигаются по одной из 6 осей
+     (Up/Down/Left/Right/Forward/Backward) по модулю N.
+4. Получатель расшифровывает кадр ключом своей текущей ячейки, извлекает
+   `offset_byte`, сдвигает координаты — состояния остаются синхронизированными.
 
-### ASCII-схема
-
-```
-                 ┌──────────────────────────────────────┐
-                 │  SpatialMatrix  N×N×N (например 8³)  │
-                 │      z=2  ┌──┬──┬──┐                 │
-                 │        ┌─ │K1│K2│K3│  ...            │
-                 │   y=1 │  ├──┼──┼──┤                  │
-                 │       ▼  │K4│K5│K6│                  │
-                 │   ┌──┬──┐└──┴──┴──┘                  │
-                 │   │K7│K8│  ▲ y                       │
-                 │   ├──┼──┤  │                          │
-                 │   │K9│Ka│  └──► x                     │
-                 │   └──┴──┘                             │
-                 │  каждая Kn = 32-байтный ключ ChaCha20 │
-                 └──────────────────────────────────────┘
-                            ▲
-             текущая ячейка (x,y,z) — ключ сообщения
-                            │
-             ┌──────────────┴──────────────┐
-             │  Plaintext (фикс. 256 байт) │
-             │  ┌────┬─────────────┬──────┐│
-             │  │len │  message    │ pad  ││
-             │  │ u16│             │ + h  ││   ← позиция h = SHA256(seed‖ctr‖len)
-             │  └────┴─────────────┴──────┘│      содержит байт следующего шага
-             └──────────────┬──────────────┘
-                            │
-                 AEAD encrypt (nonce 12B + ct 272B)
-                            │
-                            ▼
-              ┌────────────────────────────┐
-              │  Frame = nonce ‖ ciphertext│
-              └────────────────────────────┘
-```
-
----
+> **Требование:** доставка в порядке отправки. Цепочка координат делает
+> переупорядочивание невозможным — «перепрыгнутый» кадр шифровался
+> другим ключом и не пройдёт AEAD.
 
 ## Быстрый старт
 
 ```bash
 cargo build
-cargo test -- --nocapture
+cargo test
 
-# Терминал 1
-cargo run --example demo -- --role alice --proto tcp --addr 127.0.0.1:9000
-
-# Терминал 2
-cargo run --example demo -- --role bob   --proto tcp --addr 127.0.0.1:9000 \
+# Бинарь
+cargo run --bin spatial-aead -- --role alice --proto tcp --addr 127.0.0.1:9000
+cargo run --bin spatial-aead -- --role bob   --proto tcp --addr 127.0.0.1:9000 \
     --count 5 --msg "hello spatial"
+
+# Пример (тот же CLI)
+cargo run --example demo -- --role alice --proto tcp --addr 127.0.0.1:9000
+cargo run --example demo -- --role bob   --proto tcp --addr 127.0.0.1:9000
 ```
 
 Аналогично для `--proto udp` и `--proto ws`.
-
----
 
 ## Оглавление документации
 
 | Файл | О чём |
 |------|-------|
 | [`readme/01_architecture.md`](readme/01_architecture.md) | Архитектура: 3D-матрица, стеганография смещения, связка с AEAD |
-| [`readme/02_cryptography_and_security.md`](readme/02_cryptography_and_security.md) | Модель угроз, timing-атаки, `zeroize`, ограничения |
-| [`readme/03_handshake_and_protocol.md`](readme/03_handshake_and_protocol.md) | Спецификация пакетов, handshake, формат фрейма |
-| [`readme/04_transports_and_cli.md`](readme/04_transports_and_cli.md) | Запуск TCP/UDP/WS-демо, интеграция крейта |
-
----
+| [`readme/02_cryptography_and_security.md`](readme/02_cryptography_and_security.md) | Модель угроз, replay-window, pinning, rekey, ограничения |
+| [`readme/03_handshake_and_protocol.md`](readme/03_handshake_and_protocol.md) | Спецификация кадров, handshake, формат plaintext |
+| [`readme/04_transports_and_cli.md`](readme/04_transports_and_cli.md) | Запуск TCP/UDP/WS, интеграция крейта |
 
 ## Лицензия
 
-MIT OR Apache-2.0.
+Apache-2.0.
