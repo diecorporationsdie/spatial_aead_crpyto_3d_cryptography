@@ -28,8 +28,6 @@ pub trait Transport: Send {
     async fn recv_frame(&mut self) -> Result<Vec<u8>, TransportError>;
 }
 
-// ─────────────── TCP ───────────────
-
 pub struct TcpTransport {
     stream: TcpStream,
 }
@@ -43,8 +41,10 @@ impl TcpTransport {
 #[async_trait]
 impl Transport for TcpTransport {
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), TransportError> {
-        let len = frame.len() as u32;
-        self.stream.write_all(&len.to_be_bytes()).await?;
+        if frame.len() > MAX_FRAME_LEN {
+            return Err(TransportError::FrameTooLarge(frame.len(), MAX_FRAME_LEN));
+        }
+        self.stream.write_all(&(frame.len() as u32).to_be_bytes()).await?;
         self.stream.write_all(frame).await?;
         self.stream.flush().await?;
         Ok(())
@@ -63,8 +63,6 @@ impl Transport for TcpTransport {
     }
 }
 
-// ─────────────── UDP ───────────────
-
 pub struct UdpTransport {
     socket: UdpSocket,
     peer: Option<SocketAddr>,
@@ -74,6 +72,7 @@ impl UdpTransport {
     pub fn new(socket: UdpSocket) -> Self {
         Self { socket, peer: None }
     }
+
     pub fn with_peer(socket: UdpSocket, peer: SocketAddr) -> Self {
         Self { socket, peer: Some(peer) }
     }
@@ -82,6 +81,9 @@ impl UdpTransport {
 #[async_trait]
 impl Transport for UdpTransport {
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+        if frame.len() > MAX_FRAME_LEN {
+            return Err(TransportError::FrameTooLarge(frame.len(), MAX_FRAME_LEN));
+        }
         let peer = self.peer.ok_or(TransportError::NoPeer)?;
         self.socket.send_to(frame, peer).await?;
         Ok(())
@@ -97,8 +99,6 @@ impl Transport for UdpTransport {
         Ok(buf)
     }
 }
-
-// ─────────────── WebSocket ───────────────
 
 pub struct WsTransport<S> {
     ws: WebSocketStream<S>,
@@ -116,6 +116,9 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+        if frame.len() > MAX_FRAME_LEN {
+            return Err(TransportError::FrameTooLarge(frame.len(), MAX_FRAME_LEN));
+        }
         self.ws.send(Message::Binary(frame.to_vec())).await?;
         Ok(())
     }
@@ -123,7 +126,12 @@ where
     async fn recv_frame(&mut self) -> Result<Vec<u8>, TransportError> {
         loop {
             match self.ws.next().await {
-                Some(Ok(Message::Binary(b))) => return Ok(b),
+                Some(Ok(Message::Binary(b))) => {
+                    if b.len() > MAX_FRAME_LEN {
+                        return Err(TransportError::FrameTooLarge(b.len(), MAX_FRAME_LEN));
+                    }
+                    return Ok(b);
+                }
                 Some(Ok(Message::Close(_))) | None => return Err(TransportError::Closed),
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => return Err(TransportError::Ws(e)),

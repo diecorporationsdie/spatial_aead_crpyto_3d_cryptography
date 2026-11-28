@@ -1,23 +1,27 @@
 [package]
 name = "spatial-aead"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
-description = "Spatial AEAD prototype: 3D key matrix + AEAD + steganographic direction"
+description = "Spatial AEAD: 3D key matrix, replay window, explicit rekey, peer pinning"
 license = "MIT OR Apache-2.0"
 
 [lib]
 name = "spatial_aead"
 path = "src/lib.rs"
 
+[[bin]]
+name = "spatial-aead"
+path = "src/main.rs"
+
 [dependencies]
 chacha20poly1305  = { version = "0.10", features = ["std"] }
+chacha20          = { version = "0.9",  features = ["std"] }
 x25519-dalek      = { version = "2",    features = ["static_secrets"] }
 hkdf              = "0.12"
 sha2              = "0.10"
 rand              = "0.8"
 getrandom         = "0.2"
 zeroize           = "1"
-subtle            = "2"
 thiserror         = "1"
 async-trait       = "0.1"
 
@@ -25,6 +29,5 @@ tokio             = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.21"
 futures-util      = "0.3"
 
-[dev-dependencies]
 clap              = { version = "4", features = ["derive"] }
 hex               = "0.4"

@@ -1,7 +1,10 @@
-use zeroize::Zeroize;
+use chacha20::cipher::{generic_array::GenericArray, KeyIvInit, StreamCipher};
+use chacha20::ChaCha20;
+use zeroize::Zeroizing;
 
 pub const MATRIX_N: usize = 8;
 pub const KEY_SIZE: usize = 32;
+pub const CELLS: usize = MATRIX_N * MATRIX_N * MATRIX_N;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -15,7 +18,6 @@ pub enum Direction {
 }
 
 impl Direction {
-    /// `b % 6` — так байт, похожий на шум, превращается в направление.
     pub fn from_byte(b: u8) -> Self {
         match b % 6 {
             0 => Direction::Up,
@@ -25,10 +27,6 @@ impl Direction {
             4 => Direction::Forward,
             _ => Direction::Backward,
         }
-    }
-
-    pub fn to_byte(self) -> u8 {
-        self as u8
     }
 
     pub fn as_str(self) -> &'static str {
@@ -56,12 +54,9 @@ impl Coord {
         Self { x: x % n, y: y % n, z: z % n }
     }
 
-    /// Сдвиг по оси с цикличным переходом через границы (mod N).
     pub fn step(&mut self, dir: Direction) {
         let n = MATRIX_N as i32;
-        let mut x = self.x as i32;
-        let mut y = self.y as i32;
-        let mut z = self.z as i32;
+        let (mut x, mut y, mut z) = (self.x as i32, self.y as i32, self.z as i32);
         match dir {
             Direction::Up => z = (z + 1).rem_euclid(n),
             Direction::Down => z = (z - 1).rem_euclid(n),
@@ -81,19 +76,25 @@ pub struct SpatialMatrix {
 }
 
 impl SpatialMatrix {
-    /// Создать матрицу из сырых байт: ровно `N³ × 32`.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let total = MATRIX_N * MATRIX_N * MATRIX_N * KEY_SIZE;
-        if bytes.len() < total {
-            return None;
-        }
-        let mut cells = Vec::with_capacity(MATRIX_N * MATRIX_N * MATRIX_N);
-        for chunk in bytes[..total].chunks_exact(KEY_SIZE) {
-            let mut k = [0u8; KEY_SIZE];
-            k.copy_from_slice(chunk);
-            cells.push(k);
-        }
-        Some(Self { cells })
+    /// Детерминированное расширение 32-байтного master-ключа в 16 KiB
+    /// матрицу через keystream ChaCha20. Константное время, без HKDF-лимитов.
+    pub fn expand(master: &[u8]) -> Self {
+        debug_assert!(master.len() >= KEY_SIZE);
+        let mut buf = Zeroizing::new(vec![0u8; CELLS * KEY_SIZE]);
+        let key = GenericArray::from_slice(&master[..KEY_SIZE]);
+        let nonce = GenericArray::from_slice(&[0u8; 12]);
+        let mut cipher = ChaCha20::new(key, nonce);
+        cipher.apply_keystream(&mut buf[..]);
+
+        let cells = buf
+            .chunks_exact(KEY_SIZE)
+            .map(|c| {
+                let mut k = [0u8; KEY_SIZE];
+                k.copy_from_slice(c);
+                k
+            })
+            .collect();
+        Self { cells }
     }
 
     #[inline]
@@ -107,8 +108,9 @@ impl SpatialMatrix {
 
 impl Drop for SpatialMatrix {
     fn drop(&mut self) {
-        for cell in self.cells.iter_mut() {
-            cell.zeroize();
+        use zeroize::Zeroize;
+        for c in self.cells.iter_mut() {
+            c.zeroize();
         }
     }
 }
