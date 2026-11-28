@@ -77,8 +77,8 @@ impl ReplayWindow {
         Self { last: 0, bits: 0 }
     }
 
-    /// Возвращает `true`, если пакет можно принять (новый или in-window невиденный).
-    /// Слишком старые (`diff >= window`) — reject, а не accept.
+    /// `true`, если пакет можно принять (новый или in-window невиденный).
+    /// `diff >= window` — reject, а не accept.
     fn precheck(&self, seq: u64) -> bool {
         if seq > self.last {
             return true;
@@ -173,8 +173,8 @@ impl Session {
         Ok(())
     }
 
-    /// Явный rekey. Детерминирован от `(hidden_seed, epoch)` — обе стороны
-    /// придут к одинаковому состоянию, если вызовут его на одинаковом эпизоде.
+    /// Детерминирован от `(hidden_seed, epoch)` — обе стороны придут
+    /// к одинаковому состоянию, если вызовут в одной точке.
     pub fn rekey(&mut self) -> Result<(), SessionError> {
         let hk = Hkdf::<Sha256>::new(Some(&self.hidden_seed[..]), b"spatial-rekey-v2");
 
@@ -297,6 +297,17 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // hidden_seed: Zeroizing сам обнулит; явно для читаемости.
+        self.hidden_seed.fill(0);
+        self.send_counter = 0;
+        self.total = 0;
+        self.replay.reset();
+        // matrix: SpatialMatrix::Drop zeroize'ит все ячейки.
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,21 +344,31 @@ mod tests {
 
     #[test]
     fn out_of_order_fails_at_aead() {
-        // Дизайн требует in-order доставки: цепочка координат делает ключ
-        // k-го кадра зависимым от всех предыдущих, поэтому «перепрыгнутый»
-        // кадр шифровался другим ключом и не пройдёт AEAD.
+        // Skip 1 (нечётный сдвиг) гарантирует другой ключ: чётные сдвиги могут
+        // взаимно сократиться на циклической матрице 8³.
         let (mut a, mut b) = pair();
         let f0 = b.encrypt(b"0").unwrap();
         let f1 = b.encrypt(b"1").unwrap();
-        let f2 = b.encrypt(b"2").unwrap();
 
-        assert!(matches!(a.decrypt(&f2), Err(SessionError::Aead)));
-
+        assert!(matches!(a.decrypt(&f1), Err(SessionError::Aead)));
         assert_eq!(a.decrypt(&f0).unwrap(), b"0");
         assert_eq!(a.decrypt(&f1).unwrap(), b"1");
-        assert_eq!(a.decrypt(&f2).unwrap(), b"2");
-
         assert!(matches!(a.decrypt(&f1), Err(SessionError::Replay(1))));
+    }
+
+    #[test]
+    fn in_window_but_chain_mismatch_fails_at_aead() {
+        // a обработал 0..2 (last=2, coord на шаге 3). frames[6] в окне (6 > 2),
+        // но ключ цепочки на шаге 6; разница 3 (нечётная) гарантирует mismatch.
+        // Провал AEAD не портит состояние — последующие кадры идут по порядку.
+        let (mut a, mut b) = pair();
+        let frames: Vec<_> = (0..7).map(|_| b.encrypt(b"x").unwrap()).collect();
+        for f in &frames[..3] {
+            a.decrypt(f).unwrap();
+        }
+        assert!(matches!(a.decrypt(&frames[6]), Err(SessionError::Aead)));
+        assert_eq!(a.decrypt(&frames[3]).unwrap(), b"x");
+        assert_eq!(a.decrypt(&frames[4]).unwrap(), b"x");
     }
 
     #[test]

@@ -54,11 +54,33 @@ cargo run --bin spatial-aead -- --role bob   --proto ws --addr 127.0.0.1:9002
 
 ## 4.5. Интеграция в свой проект
 
+### Через хелперы (без pinning/PSK)
+
+```rust
+use spatial_aead::{server_handshake, client_handshake};
+use spatial_aead::transport::{TcpTransport, Transport};
+
+// Server (Alice)
+let (stream, _) = listener.accept().await?;
+let mut t = TcpTransport::new(stream);
+let mut session = server_handshake(&mut t).await?;
+
+// Client (Bob)
+let stream = TcpStream::connect(addr).await?;
+let mut t = TcpTransport::new(stream);
+let mut session = client_handshake(&mut t).await?;
+```
+
+`HandshakeHelperError` объединяет `HandshakeError`, `TransportError` и
+`BadHello(len)` — достаточно привести к своему `Box<dyn Error>`.
+
+### Вручную (pinning / PSK)
+
 ```rust
 use spatial_aead::{Handshake, Session};
 use spatial_aead::transport::{Transport, TcpTransport};
 
-let hs = Handshake::new()?;
+let hs = Handshake::with_psk_and_peer(psk, expected_peer_pub)?;
 let my_pub = hs.public_bytes();
 transport.send_frame(&my_pub).await?;
 
@@ -76,9 +98,6 @@ let back = transport.recv_frame().await?;
 let msg = session.decrypt(&back)?;
 ```
 
-Для pinning используйте `Handshake::with_expected_peer(peer_pub)`;
-для PSK — `Handshake::with_psk_and_peer(psk, peer_pub)`.
-
 ## 4.6. Тесты
 
 ```bash
@@ -88,3 +107,16 @@ cargo test -- --nocapture
 Тест поднимает на loopback TCP, UDP и WebSocket пары сервер/клиент.
 Для каждого протокола: X25519-handshake → 5 сообщений → вывод координат
 и hex-префикса шифротекста → проверка попарной уникальности шифротекстов.
+
+## 4.7. Release-профиль
+
+`Cargo.toml` включает:
+
+```toml
+[profile.release]
+lto           = true
+codegen-units = 1
+```
+
+Для продакшена дополнительно: `panic = "abort"`, `strip = "symbols"`,
+`opt-level = "z"` (по вкусу).

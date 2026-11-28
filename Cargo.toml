@@ -1,9 +1,11 @@
+# Cargo.toml
+
 [package]
 name = "spatial-aead"
 version = "0.3.0"
 edition = "2021"
 description = "Spatial AEAD: 3D key matrix, replay window, explicit rekey, peer pinning"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 [lib]
 name = "spatial_aead"
@@ -31,3 +33,7 @@ futures-util      = "0.3"
 
 clap              = { version = "4", features = ["derive"] }
 hex               = "0.4"
+
+[profile.release]
+lto           = true
+codegen-units = 1

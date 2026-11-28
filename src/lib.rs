@@ -2,11 +2,13 @@
 //! явным rekey и pinning пира.
 
 pub mod handshake;
+pub mod helpers;
 pub mod matrix;
 pub mod session;
 pub mod transport;
 
 pub use handshake::{DerivedState, Handshake, HandshakeError};
+pub use helpers::{client_handshake, server_handshake, HandshakeHelperError};
 pub use matrix::{Coord, Direction, SpatialMatrix, KEY_SIZE, MATRIX_N};
 pub use session::{
     Session, SessionConfig, SessionError, SessionStats, CIPHERTEXT_FRAME_SIZE,

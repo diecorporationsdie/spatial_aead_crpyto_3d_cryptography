@@ -48,6 +48,19 @@ cargo run --example demo -- --role bob   --proto tcp --addr 127.0.0.1:9000
 
 Аналогично для `--proto udp` и `--proto ws`.
 
+## Для интеграторов
+
+Готовые хелперы рукопожатия — без ручной сборки кадров:
+
+```rust
+use spatial_aead::{server_handshake, client_handshake};
+
+let mut session = server_handshake(&mut transport).await?;  // сервер
+let mut session = client_handshake(&mut transport).await?;  // клиент
+```
+
+Для pinning/PSK — `Handshake` вручную (см. `readme/04_transports_and_cli.md § 4.5`).
+
 ## Оглавление документации
 
 | Файл | О чём |

@@ -10,7 +10,7 @@
 | Чтение трафика | ChaCha20Poly1305 (IND-CPA) |
 | Атака на повтор (replay) | Случайный nonce + `ReplayWindow` (64 бита) |
 | Активный MITM при pinning | `Handshake::with_expected_peer` / `with_psk_and_peer` |
-| Утечка ключей из RAM | `zeroize` + `ZeroizeOnDrop` |
+| Утечка ключей из RAM | `zeroize` + явный `Drop for Session` |
 | Утечка длины сообщения | Фиксированный plaintext 256 байт |
 | Пассивный MITM без pinning | X25519 ECDH (**ограничение!**) |
 
@@ -37,7 +37,8 @@
 
 Замечание: переупорядоченный in-window кадр всё равно отвергается — но
 уже на уровне AEAD (другой ключ из-за цепочки координат), а не окна.
-Окно отсекает дубли и заведомо устаревшие повторы.
+Окно отсекает дубли и заведомо устаревшие повторы; цепочка отсекает
+пропуски.
 
 ## 2.4. Nonce
 
@@ -48,7 +49,9 @@
 ## 2.5. Zeroize
 
 * `SpatialMatrix::drop` → `zeroize()` всех ячеек.
-* `Session::drop` → `zeroize()` `hidden_seed`.
+* `Session::drop` → явный `hidden_seed.fill(0)`, сброс `send_counter`,
+  `total` и `replay`. Поле `hidden_seed: Zeroizing<[u8; 32]>` дополнительно
+  обнуляется на своём `Drop`.
 * `DerivedState::drop` → `zeroize()` `hidden_seed`.
 * Plaintext-буфер обнуляется через `Zeroizing`.
 
@@ -72,3 +75,4 @@
 3. Принудительная in-order доставка (TCP/QUIC) или ACK-rollback для UDP.
 4. Отдельный процесс / анклав для матрицы ключей.
 5. Ротация PSK и pinning-ключей вне протокола.
+6. Сборка с `lto = true`, `codegen-units = 1` (уже в `[profile.release]`).

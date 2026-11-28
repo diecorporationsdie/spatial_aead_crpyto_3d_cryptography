@@ -4,8 +4,8 @@
 //! cargo run --example demo -- --role bob   --proto tcp --addr 127.0.0.1:9000
 
 use clap::{Parser, ValueEnum};
+use spatial_aead::helpers::{client_handshake, server_handshake};
 use spatial_aead::transport::{TcpTransport, Transport, UdpTransport, WsTransport};
-use spatial_aead::{Handshake, Session};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 #[derive(Parser, Debug)]
@@ -52,25 +52,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 }
 
-// ─────────── общая логика ───────────
-
 async fn run_alice<T: Transport>(
     mut t: T,
     count: usize,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let hs = Handshake::new()?;
-    let hello = t.recv_frame().await?;
-    if hello.len() != 32 {
-        return Err("bad ClientHello".into());
-    }
-    let mut bob_pub = [0u8; 32];
-    bob_pub.copy_from_slice(&hello);
-
-    let alice_pub = hs.public_bytes();
-    t.send_frame(&alice_pub).await?;
-
-    let state = hs.complete(bob_pub)?;
-    let mut session = Session::new(state);
+    let mut session = server_handshake(&mut t).await?;
     println!("[Alice] handshake ok, start coord = {:?}", session.coord());
 
     for i in 0..count {
@@ -94,19 +80,7 @@ async fn run_bob<T: Transport>(
     count: usize,
     msg: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let hs = Handshake::new()?;
-    let bob_pub = hs.public_bytes();
-    t.send_frame(&bob_pub).await?;
-
-    let hello = t.recv_frame().await?;
-    if hello.len() != 32 {
-        return Err("bad ServerHello".into());
-    }
-    let mut alice_pub = [0u8; 32];
-    alice_pub.copy_from_slice(&hello);
-
-    let state = hs.complete(alice_pub)?;
-    let mut session = Session::new(state);
+    let mut session = client_handshake(&mut t).await?;
     println!("[Bob]   handshake ok, start coord = {:?}", session.coord());
 
     for i in 0..count {
@@ -127,8 +101,6 @@ async fn run_bob<T: Transport>(
     Ok(())
 }
 
-// ─────────── TCP ───────────
-
 async fn tcp_alice(a: &Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(&a.addr).await?;
     println!("[Alice/TCP] listening on {}", a.addr);
@@ -143,8 +115,6 @@ async fn tcp_bob(a: &Args) -> Result<(), Box<dyn std::error::Error + Send + Sync
     run_bob(TcpTransport::new(stream), a.count, &a.msg).await
 }
 
-// ─────────── UDP ───────────
-
 async fn udp_alice(a: &Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let socket = UdpSocket::bind(&a.addr).await?;
     println!("[Alice/UDP] bound on {}", a.addr);
@@ -152,15 +122,12 @@ async fn udp_alice(a: &Args) -> Result<(), Box<dyn std::error::Error + Send + Sy
 }
 
 async fn udp_bob(a: &Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Соединяемся в UDP-смысле: "connect" фиксирует peer.
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     socket.connect(&a.addr).await?;
     let peer = a.addr.parse()?;
     println!("[Bob/UDP] connected to {}", a.addr);
     run_bob(UdpTransport::with_peer(socket, peer), a.count, &a.msg).await
 }
-
-// ─────────── WebSocket ───────────
 
 async fn ws_alice(a: &Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(&a.addr).await?;
