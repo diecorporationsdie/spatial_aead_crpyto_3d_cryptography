@@ -56,7 +56,23 @@ seed   := HKDF(master, info="spatial-hidden-seed-v2")
 Pinning: если задан `expected_peer`, `Handshake::complete` сравнивает
 `peer_pub` до DH и возвращает `PeerMismatch` при расхождении.
 
-## 3.3. Формат plaintext (внутри AEAD)
+## 3.3. Хелперы рукопожатия
+
+Для стандартного случая (без pinning/PSK) — две асинхронные функции в
+`spatial_aead::helpers`:
+
+```rust
+pub async fn server_handshake<T: Transport>(t: &mut T)
+    -> Result<Session, HandshakeHelperError>;
+pub async fn client_handshake<T: Transport>(t: &mut T)
+    -> Result<Session, HandshakeHelperError>;
+```
+
+Обе выполняют: обмен 32-байтными ключами, проверку длины (`HELLO_LEN`),
+`Handshake::complete`, создание `Session`. Порядок send/recv различается
+по роли; парсинг и валидация вынесены в общий `finish`.
+
+## 3.4. Формат plaintext (внутри AEAD)
 
 | Смещение | Размер  | Поле |
 |----------|---------|------|
@@ -67,7 +83,7 @@ Pinning: если задан `expected_peer`, `Handshake::complete` сравни
 
 где `h = 2 + len + (SHA256(hidden_seed ‖ seq ‖ len)[0] % (254 − len))`.
 
-## 3.4. Псевдокод отправителя
+## 3.5. Псевдокод отправителя
 
 ```python
 def send(msg):
@@ -82,7 +98,7 @@ def send(msg):
     send_counter += 1
 ```
 
-## 3.5. Псевдокод получателя
+## 3.6. Псевдокод получателя
 
 ```python
 def recv(frame):
@@ -99,7 +115,7 @@ def recv(frame):
     return msg
 ```
 
-## 3.6. Транспортный фрейминг
+## 3.7. Транспортный фрейминг
 
 | Транспорт  | Как передаётся data-фрейм |
 |------------|---------------------------|
@@ -110,7 +126,7 @@ def recv(frame):
 На всех транспортах действует `MAX_FRAME_LEN = 64 KiB` (проверка и на
 отправку, и на приём).
 
-## 3.7. In-order
+## 3.8. In-order
 
 См. `readme/01_architecture.md § 1.6`. Переупорядоченные кадры
 отвергаются AEAD; replay window отсекает дубли и заведомо устаревшие

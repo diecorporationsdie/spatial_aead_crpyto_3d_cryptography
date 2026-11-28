@@ -1,38 +1,15 @@
 //! Сквозные тесты TCP / UDP / WebSocket.
 
+use spatial_aead::helpers::{client_handshake, server_handshake};
 use spatial_aead::transport::{TcpTransport, Transport, UdpTransport, WsTransport};
-use spatial_aead::{Handshake, Session, SessionError};
+use spatial_aead::{Session, SessionError};
 use std::collections::HashSet;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
-async fn handshake_alice<T: Transport>(t: &mut T) -> Result<Session, BoxErr> {
-    let hs = Handshake::new()?;
-    let hello = t.recv_frame().await?;
-    if hello.len() != 32 {
-        return Err("bad ClientHello".into());
-    }
-    let mut peer = [0u8; 32];
-    peer.copy_from_slice(&hello);
-    t.send_frame(&hs.public_bytes()).await?;
-    Ok(Session::new(hs.complete(peer)?))
-}
-
-async fn handshake_bob<T: Transport>(t: &mut T) -> Result<Session, BoxErr> {
-    let hs = Handshake::new()?;
-    t.send_frame(&hs.public_bytes()).await?;
-    let hello = t.recv_frame().await?;
-    if hello.len() != 32 {
-        return Err("bad ServerHello".into());
-    }
-    let mut peer = [0u8; 32];
-    peer.copy_from_slice(&hello);
-    Ok(Session::new(hs.complete(peer)?))
-}
-
 async fn alice_run<T: Transport>(mut t: T, count: usize) -> Result<Vec<Vec<u8>>, BoxErr> {
-    let mut session = handshake_alice(&mut t).await?;
+    let mut session = server_handshake(&mut t).await?;
     println!("    [Alice] start coord = {:?}", session.coord());
 
     let mut frames = Vec::new();
@@ -53,7 +30,7 @@ async fn alice_run<T: Transport>(mut t: T, count: usize) -> Result<Vec<Vec<u8>>,
 }
 
 async fn bob_run<T: Transport>(mut t: T, count: usize) -> Result<Vec<Vec<u8>>, BoxErr> {
-    let mut session = handshake_bob(&mut t).await?;
+    let mut session = client_handshake(&mut t).await?;
     println!("    [Bob]   start coord = {:?}", session.coord());
 
     let payload = b"identical-payload-for-non-determinism";
@@ -140,14 +117,14 @@ async fn tcp_replay_rejected() {
     let s = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut t = TcpTransport::new(stream);
-        let mut session = handshake_alice(&mut t).await.unwrap();
+        let mut session: Session = server_handshake(&mut t).await.unwrap();
         let f = t.recv_frame().await.unwrap();
         session.decrypt(&f).unwrap();
         assert!(matches!(session.decrypt(&f), Err(SessionError::Replay(_))));
     });
     let c = tokio::spawn(async move {
         let mut t = TcpTransport::new(TcpStream::connect(addr).await.unwrap());
-        let mut session = handshake_bob(&mut t).await.unwrap();
+        let mut session: Session = client_handshake(&mut t).await.unwrap();
         let f = session.encrypt(b"once").unwrap();
         t.send_frame(&f).await.unwrap();
         t.send_frame(&f).await.unwrap();

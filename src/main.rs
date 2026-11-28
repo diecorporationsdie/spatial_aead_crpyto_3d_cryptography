@@ -1,8 +1,9 @@
 //! CLI: запускает Alice (server) или Bob (client) на TCP/UDP/WS.
 
 use clap::{Parser, ValueEnum};
+use spatial_aead::helpers::{client_handshake, server_handshake};
 use spatial_aead::transport::{TcpTransport, Transport, UdpTransport, WsTransport};
-use spatial_aead::{Handshake, Session};
+
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
@@ -48,32 +49,8 @@ async fn main() -> Result<(), BoxErr> {
     }
 }
 
-async fn handshake_alice<T: Transport>(t: &mut T) -> Result<Session, BoxErr> {
-    let hs = Handshake::new()?;
-    let hello = t.recv_frame().await?;
-    if hello.len() != 32 {
-        return Err("bad ClientHello".into());
-    }
-    let mut peer = [0u8; 32];
-    peer.copy_from_slice(&hello);
-    t.send_frame(&hs.public_bytes()).await?;
-    Ok(Session::new(hs.complete(peer)?))
-}
-
-async fn handshake_bob<T: Transport>(t: &mut T) -> Result<Session, BoxErr> {
-    let hs = Handshake::new()?;
-    t.send_frame(&hs.public_bytes()).await?;
-    let hello = t.recv_frame().await?;
-    if hello.len() != 32 {
-        return Err("bad ServerHello".into());
-    }
-    let mut peer = [0u8; 32];
-    peer.copy_from_slice(&hello);
-    Ok(Session::new(hs.complete(peer)?))
-}
-
 async fn run_alice<T: Transport>(mut t: T, count: usize) -> Result<(), BoxErr> {
-    let mut s = handshake_alice(&mut t).await?;
+    let mut s = server_handshake(&mut t).await?;
     println!("[Alice] handshake ok coord={:?}", s.coord());
     for i in 0..count {
         let f = t.recv_frame().await?;
@@ -89,7 +66,7 @@ async fn run_alice<T: Transport>(mut t: T, count: usize) -> Result<(), BoxErr> {
 }
 
 async fn run_bob<T: Transport>(mut t: T, count: usize, msg: &str) -> Result<(), BoxErr> {
-    let mut s = handshake_bob(&mut t).await?;
+    let mut s = client_handshake(&mut t).await?;
     println!("[Bob]   handshake ok coord={:?}", s.coord());
     for i in 0..count {
         let f = s.encrypt(msg.as_bytes())?;
