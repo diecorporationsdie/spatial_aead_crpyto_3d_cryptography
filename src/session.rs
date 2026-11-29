@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Key, Nonce,
@@ -9,10 +11,11 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::config::{REPLAY_ACK_BUDGET, REPLAY_ACK_WINDOW};
 use crate::handshake::DerivedState;
 use crate::heuristics::{
-    ThreatLevel, ACK_TIMEOUT_HIGH, ACK_TIMEOUT_MEDIUM, FAILURES_HIGH, FAILURES_LOW,
-    FAILURES_MEDIUM,
+    ThreatLevel, ACK_RATE_LIMITED_HIGH, ACK_RATE_LIMITED_MEDIUM, ACK_TIMEOUT_HIGH,
+    ACK_TIMEOUT_MEDIUM, FAILURES_HIGH, FAILURES_LOW, FAILURES_MEDIUM,
 };
 use crate::matrix::{Coord, Direction, SpatialMatrix, KEY_SIZE};
 use crate::transport::TransportError;
@@ -67,16 +70,22 @@ pub struct SessionStats {
     pub aead_failures: u64,
     pub replay_attempts: u64,
     pub ack_timeouts: u64,
+    pub ack_rate_limited: u64,
     pub bad_frames: u64,
 }
 
 impl SessionStats {
     pub fn threat_level(&self) -> ThreatLevel {
-        let failures =
-            self.aead_failures + self.replay_attempts + self.bad_frames;
-        if self.ack_timeouts >= ACK_TIMEOUT_HIGH || failures >= FAILURES_HIGH {
+        let failures = self.aead_failures + self.replay_attempts + self.bad_frames;
+        if self.ack_timeouts >= ACK_TIMEOUT_HIGH
+            || self.ack_rate_limited >= ACK_RATE_LIMITED_HIGH
+            || failures >= FAILURES_HIGH
+        {
             ThreatLevel::High
-        } else if self.ack_timeouts >= ACK_TIMEOUT_MEDIUM || failures >= FAILURES_MEDIUM {
+        } else if self.ack_timeouts >= ACK_TIMEOUT_MEDIUM
+            || self.ack_rate_limited >= ACK_RATE_LIMITED_MEDIUM
+            || failures >= FAILURES_MEDIUM
+        {
             ThreatLevel::Medium
         } else if failures >= FAILURES_LOW {
             ThreatLevel::Low
@@ -144,6 +153,47 @@ impl ReplayWindow {
     }
 }
 
+/// Ограничивает число ACK, отправляемых на ретрансмиты одного `seq`.
+/// Защищает от amplification-атаки: атакующий не сможет заставить
+/// получателя генерировать неограниченный поток HMAC-ACK.
+pub(crate) struct AckRateLimiter {
+    budget: u32,
+    window: Duration,
+    state: Option<(u64, u32, Instant)>,
+}
+
+impl AckRateLimiter {
+    pub(crate) fn new(budget: u32, window: Duration) -> Self {
+        Self { budget: budget.max(1), window, state: None }
+    }
+
+    /// `true` — можно отправить ACK; иначе — дропнуть без ответа.
+    pub(crate) fn allow(&mut self, seq: u64) -> bool {
+        let now = Instant::now();
+        match self.state {
+            Some((s, rem, start)) if s == seq => {
+                if now.duration_since(start) >= self.window {
+                    self.state = Some((seq, self.budget.saturating_sub(1), now));
+                    true
+                } else if rem > 0 {
+                    self.state = Some((seq, rem - 1, start));
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.state = Some((seq, self.budget.saturating_sub(1), now));
+                true
+            }
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.state = None;
+    }
+}
+
 pub struct Session {
     config: SessionConfig,
     matrix: SpatialMatrix,
@@ -155,6 +205,7 @@ pub struct Session {
     total: u64,
     replay: ReplayWindow,
     pub(crate) last_decrypted_seq: Option<u64>,
+    pub(crate) ack_limiter: AckRateLimiter,
     pub(crate) stats: SessionStats,
 }
 
@@ -177,6 +228,7 @@ impl Session {
             total: 0,
             replay: ReplayWindow::new(),
             last_decrypted_seq: None,
+            ack_limiter: AckRateLimiter::new(REPLAY_ACK_BUDGET, REPLAY_ACK_WINDOW),
             stats: SessionStats::default(),
         }
     }
@@ -266,12 +318,16 @@ impl Session {
         self.matrix = SpatialMatrix::expand(&master[..]);
         self.coord = Coord::new(coord_bytes[0], coord_bytes[1], coord_bytes[2]);
         self.hidden_seed = seed;
-        self.ack_key = Zeroizing::new(derive_ack_key(&self.hidden_seed[..], self.epoch.wrapping_add(1)));
+        self.ack_key = Zeroizing::new(derive_ack_key(
+            &self.hidden_seed[..],
+            self.epoch.wrapping_add(1),
+        ));
         self.epoch = self.epoch.wrapping_add(1);
         self.send_counter = 0;
         self.total = 0;
         self.replay.reset();
         self.last_decrypted_seq = None;
+        self.ack_limiter.reset();
         self.stats.rekeys += 1;
         Ok(())
     }
@@ -395,6 +451,7 @@ impl Drop for Session {
         self.total = 0;
         self.replay.reset();
         self.last_decrypted_seq = None;
+        self.ack_limiter.reset();
     }
 }
 
@@ -550,5 +607,23 @@ mod tests {
         tampered[0] ^= 0xFF;
         let _ = a.decrypt(&tampered);
         assert_eq!(a.threat_level(), ThreatLevel::Low);
+    }
+
+    #[test]
+    fn ack_limiter_budget() {
+        let mut lim = AckRateLimiter::new(3, Duration::from_secs(3600));
+        assert!(lim.allow(7));
+        assert!(lim.allow(7));
+        assert!(lim.allow(7));
+        assert!(!lim.allow(7));
+        assert!(lim.allow(8));
+    }
+
+    #[test]
+    fn ack_limiter_resets_window() {
+        let mut lim = AckRateLimiter::new(1, Duration::from_secs(0));
+        assert!(lim.allow(5));
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(lim.allow(5));
     }
 }

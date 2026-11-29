@@ -1,5 +1,9 @@
-use thiserror::Error;
+use std::time::Duration;
 
+use thiserror::Error;
+use tokio::time::timeout;
+
+use crate::config::HANDSHAKE_TIMEOUT;
 use crate::handshake::{Handshake, HandshakeError};
 use crate::session::Session;
 use crate::transport::{Transport, TransportError};
@@ -14,6 +18,8 @@ pub enum HandshakeHelperError {
     Transport(#[from] TransportError),
     #[error("bad hello: expected {HELLO_LEN} bytes, got {0}")]
     BadHello(usize),
+    #[error("handshake timeout")]
+    Timeout,
 }
 
 #[derive(Clone, Copy)]
@@ -25,16 +31,40 @@ enum Role {
 pub async fn server_handshake<T: Transport>(
     t: &mut T,
 ) -> Result<Session, HandshakeHelperError> {
-    exchange(t, Role::Server).await
+    server_handshake_with_timeout(t, HANDSHAKE_TIMEOUT).await
 }
 
 pub async fn client_handshake<T: Transport>(
     t: &mut T,
 ) -> Result<Session, HandshakeHelperError> {
-    exchange(t, Role::Client).await
+    client_handshake_with_timeout(t, HANDSHAKE_TIMEOUT).await
+}
+
+pub async fn server_handshake_with_timeout<T: Transport>(
+    t: &mut T,
+    dur: Duration,
+) -> Result<Session, HandshakeHelperError> {
+    exchange(t, Role::Server, dur).await
+}
+
+pub async fn client_handshake_with_timeout<T: Transport>(
+    t: &mut T,
+    dur: Duration,
+) -> Result<Session, HandshakeHelperError> {
+    exchange(t, Role::Client, dur).await
 }
 
 async fn exchange<T: Transport>(
+    t: &mut T,
+    role: Role,
+    dur: Duration,
+) -> Result<Session, HandshakeHelperError> {
+    timeout(dur, exchange_inner(t, role))
+        .await
+        .map_err(|_| HandshakeHelperError::Timeout)?
+}
+
+async fn exchange_inner<T: Transport>(
     t: &mut T,
     role: Role,
 ) -> Result<Session, HandshakeHelperError> {
