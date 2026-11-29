@@ -1,6 +1,6 @@
 //! Надёжная доставка для UDP через ACK по схеме stop-and-wait.
 //!
-//! Внимание: режим рассчитан на строгий ping-pong (без пайплайна).
+//! Режим рассчитан на строгий ping-pong (без пайплайна).
 //! Для TCP/WS методы не нужны — они уже дают in-order доставку.
 
 use std::time::Duration;
@@ -70,10 +70,15 @@ impl Session {
                     return Ok(msg);
                 }
                 Err(SessionError::Replay(seq)) if Some(seq) == self.last_received_seq() => {
-                    // Легитимный ретрансмит: предыдущий ACK потерялся.
-                    // Ack'аем и продолжаем ждать настоящий кадр.
-                    let ack = self.make_ack(seq);
-                    t.send_frame(&ack).await?;
+                    // Легитимный ретрансмит: предыдущий ACK потерялся. ACK'аем
+                    // повторно, но не более `REPLAY_ACK_BUDGET` раз за окно —
+                    // иначе атакующий получит amplification-вектор.
+                    if self.ack_limiter.allow(seq) {
+                        let ack = self.make_ack(seq);
+                        t.send_frame(&ack).await?;
+                    } else {
+                        self.stats.ack_rate_limited += 1;
+                    }
                 }
                 Err(e) => return Err(e),
             }

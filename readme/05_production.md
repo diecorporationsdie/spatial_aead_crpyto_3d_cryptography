@@ -16,18 +16,17 @@
 
 ### Крипто-гигиена
 
-- [ ] **Хранение static-ключей**: TPM / Secure Enclave / OS keychain.
-  Не храните `NoiseIdentity::from_bytes` в конфиге.
-- [ ] **Ротация PSK** и pinning-ключей вне протокола.
-- [ ] **Per-cell nonce-counter** вместо случайного nonce (защита от
-  birthday collision при >2³² кадрах на одной ячейке).
-- [ ] **Forward secrecy per-frame**: ratchet ключей поверх существующего
-  rekey (сейчас FS только на уровне эпох).
-- [ ] **Формальный аудит HKDF info-строк** (`spatial-*`, `noise-psk-mix`,
-  `rekey-*`) — они и есть domain separation.
-- [ ] **Сравнение по `subtle`** во всех местах, где сравниваются секреты.
-- [ ] **Запрет деградации** классический Handshake → Noise: при
-  production-конфиге требовать `noise_*`, не `Handshake::new()`.
+- [x] **Таймаут на handshake** (`HANDSHAKE_TIMEOUT = 30s`, переопределяемо
+  через `*_with_timeout`).
+- [x] **Rate-limit на replay-ACK** (`REPLAY_ACK_BUDGET = 5`,
+  `REPLAY_ACK_WINDOW = 1s`).
+- [ ] Хранение static-ключей: TPM / Secure Enclave / OS keychain.
+- [ ] Ротация PSK и pinning-ключей вне протокола.
+- [ ] Per-cell nonce-counter вместо случайного nonce.
+- [ ] Forward secrecy per-frame (ratchet поверх rekey).
+- [ ] Формальный аудит HKDF info-строк.
+- [ ] Сравнение по `subtle` во всех местах, где сравниваются секреты.
+- [ ] Запрет деградации классический Handshake → Noise в prod-конфиге.
 
 ### Устойчивость
 

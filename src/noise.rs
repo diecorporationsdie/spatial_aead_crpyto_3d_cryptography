@@ -1,10 +1,14 @@
+use std::time::Duration;
+
 use hkdf::Hkdf;
 use sha2::Sha256;
 use snow::HandshakeState;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use tokio::time::timeout;
 use zeroize::Zeroizing;
 
+use crate::config::HANDSHAKE_TIMEOUT;
 use crate::handshake::{DerivedState, HandshakeError};
 use crate::session::Session;
 use crate::transport::{Transport, TransportError};
@@ -26,6 +30,8 @@ pub enum NoiseError {
     NoRemoteStatic,
     #[error("noise handshake produced unexpected hash length")]
     BadHash,
+    #[error("handshake timeout")]
+    Timeout,
     #[error("OS randomness unavailable")]
     Rng,
 }
@@ -61,6 +67,46 @@ pub async fn noise_server_handshake<T: Transport>(
     expected_peer: Option<[u8; 32]>,
     psk: Option<[u8; 32]>,
 ) -> Result<Session, NoiseError> {
+    noise_server_handshake_with_timeout(t, identity, expected_peer, psk, HANDSHAKE_TIMEOUT).await
+}
+
+pub async fn noise_client_handshake<T: Transport>(
+    t: &mut T,
+    identity: &NoiseIdentity,
+    expected_peer: Option<[u8; 32]>,
+    psk: Option<[u8; 32]>,
+) -> Result<Session, NoiseError> {
+    noise_client_handshake_with_timeout(t, identity, expected_peer, psk, HANDSHAKE_TIMEOUT).await
+}
+
+pub async fn noise_server_handshake_with_timeout<T: Transport>(
+    t: &mut T,
+    identity: &NoiseIdentity,
+    expected_peer: Option<[u8; 32]>,
+    psk: Option<[u8; 32]>,
+    dur: Duration,
+) -> Result<Session, NoiseError> {
+    let fut = noise_server_inner(t, identity, expected_peer, psk);
+    timeout(dur, fut).await.map_err(|_| NoiseError::Timeout)?
+}
+
+pub async fn noise_client_handshake_with_timeout<T: Transport>(
+    t: &mut T,
+    identity: &NoiseIdentity,
+    expected_peer: Option<[u8; 32]>,
+    psk: Option<[u8; 32]>,
+    dur: Duration,
+) -> Result<Session, NoiseError> {
+    let fut = noise_client_inner(t, identity, expected_peer, psk);
+    timeout(dur, fut).await.map_err(|_| NoiseError::Timeout)?
+}
+
+async fn noise_server_inner<T: Transport>(
+    t: &mut T,
+    identity: &NoiseIdentity,
+    expected_peer: Option<[u8; 32]>,
+    psk: Option<[u8; 32]>,
+) -> Result<Session, NoiseError> {
     let mut state = build_responder(identity)?;
     // XX: <- e
     read_noise(t, &mut state).await?;
@@ -71,7 +117,7 @@ pub async fn noise_server_handshake<T: Transport>(
     finish(state, expected_peer, psk)
 }
 
-pub async fn noise_client_handshake<T: Transport>(
+async fn noise_client_inner<T: Transport>(
     t: &mut T,
     identity: &NoiseIdentity,
     expected_peer: Option<[u8; 32]>,
