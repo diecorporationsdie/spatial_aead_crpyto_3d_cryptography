@@ -1,5 +1,3 @@
-# readme/02_cryptography_and_security.md
-
 # 02. Криптография и безопасность
 
 ## 2.1. Модель угроз
@@ -10,69 +8,101 @@
 | Чтение трафика | ChaCha20Poly1305 (IND-CPA) |
 | Атака на повтор (replay) | Случайный nonce + `ReplayWindow` (64 бита) |
 | Активный MITM при pinning | `Handshake::with_expected_peer` / `with_psk_and_peer` |
+| Активный MITM с аутентификацией | **Noise_XX** + pinning static-ключа |
+| Потеря ACK на UDP | `send_reliable` / `recv_reliable` (stop-and-wait) |
 | Утечка ключей из RAM | `zeroize` + явный `Drop for Session` |
 | Утечка длины сообщения | Фиксированный plaintext 256 байт |
-| Пассивный MITM без pinning | X25519 ECDH (**ограничение!**) |
+| Обнаружение MITM-попытки | `Session::threat_level` (эвристика) |
 
 ## 2.2. Что НЕ защищено
 
-* **MITM без pinning.** `Handshake::new()` не аутентифицирует пира — как
-  и любой голый ECDH. Используйте `with_expected_peer` / `with_psk_and_peer`
-  либо оборачивайте handshake в Noise XX / TLS 1.3.
+* **MITM без pinning (классический Handshake).** `Handshake::new()` не
+  аутентифицирует пира. Используйте `with_expected_peer` / `with_psk_and_peer`
+  либо **Noise_XX** (`noise_server_handshake` / `noise_client_handshake`).
 * **Потеря и переупорядочивание пакетов.** Цепочка координат требует
-  in-order доставки. Для UDP нужен свой ACK/rollback (вне прототипа).
+  in-order доставки. TCP/QUIC — нативно. UDP — через `send_reliable`.
 * **Метаданные.** Размер кадра фиксирован (292 байта), но сам факт обмена
   виден; долговременные корреляции возможны.
+* **DoS через ACK-flood.** `recv_reliable` ack'ает ретрансмиты последнего
+  seq. Злоумышленник, спамящий ретрансмитами, удержит сессию в цикле.
+  См. `readme/05 § rate-limit`.
 
 ## 2.3. Replay window
 
 `ReplayWindow` — 64-битное скользящее окно, аналог IPsec.
 
 * `seq > last` — принимаем (новый).
-* `last − seq < 64` и бит не установлен — принимаем (in-window, не видели).
-* `last − seq >= 64` — **отвергаем** (`Replay`): «древние» кадры не
-  проходят даже как edge-case.
-* `commit(seq)` вызывается **только после успешного AEAD-дешифрования**,
-  так что неудачная попытка не сдвигает состояние.
+* `last − seq < 64` и бит не установлен — принимаем (in-window).
+* `last − seq >= 64` — **отвергаем** (`Replay`).
+* `commit(seq)` — только после успешного AEAD-дешифрования.
 
-Замечание: переупорядоченный in-window кадр всё равно отвергается — но
-уже на уровне AEAD (другой ключ из-за цепочки координат), а не окна.
-Окно отсекает дубли и заведомо устаревшие повторы; цепочка отсекает
-пропуски.
+Повтор **последнего успешно расшифрованного** `seq` не инкрементирует
+`replay_attempts` (это легитимный ретрансмит при потере ACK). Все прочие
+повторы считаются атакой.
 
-## 2.4. Nonce
+## 2.4. Noise_XX (аутентификация)
 
-На каждый кадр — свежий случайный 12-байтный nonce (OsRng). Вероятность
-коллизии `(key, nonce)` при разумных объёмах пренебрежима. Для
-долгоживущих сессий разумно перейти на per-cell counter nonce.
+`Noise_XX_25519_ChaChaPoly_SHA256` — обе стороны аутентифицируют
+друг друга по static X25519-ключам, эфемерные ключи дают forward secrecy.
 
-## 2.5. Zeroize
+* Pinning: `expected_peer` сравнивается с `state.get_remote_static()`
+  после handshake → `PeerMismatch`.
+* PSK: `psk` миксуется через HKDF поверх `handshake_hash` до вывода
+  `DerivedState`. Пассивный MITM без PSK не сможет расшифровать сессию
+  даже при утечке static-ключей.
 
-* `SpatialMatrix::drop` → `zeroize()` всех ячеек.
-* `Session::drop` → явный `hidden_seed.fill(0)`, сброс `send_counter`,
-  `total` и `replay`. Поле `hidden_seed: Zeroizing<[u8; 32]>` дополнительно
-  обнуляется на своём `Drop`.
-* `DerivedState::drop` → `zeroize()` `hidden_seed`.
-* Plaintext-буфер обнуляется через `Zeroizing`.
+## 2.5. UDP ACK
 
-## 2.6. Constant-time
+`send_reliable` отправляет кадр, ждёт `ACK_LEN = 24` байта
+(`seq(8) ‖ HMAC-SHA256(ack_key, seq)[..16]`), при таймауте — ретрансмит
+до `max_retries`. `recv_reliable` после успешного `decrypt` отправляет
+ACK; на ретрансмит последнего seq отвечает ACK'ом повторно.
 
-Арифметика координат — `i32` с `rem_euclid`, ветвлений по секрету нет.
-Тег Poly1305 проверяется AEAD-библиотекой (constant-time).
+* `ack_key` выводится из `(hidden_seed, epoch)` через HKDF, симметричен.
+* Сравнение ACK — `subtle::ConstantTimeEq`.
+* Режим рассчитан на **строгий ping-pong** (без пайплайна). Для пайплайна
+  используйте TCP/QUIC.
 
-## 2.7. Rekey
+## 2.6. Эвристика MITM
 
-* `Session::rekey()` публичный, детерминирован от `(hidden_seed, epoch)`.
-* `DEFAULT_REKEY_INTERVAL = 0` — авто-rekey выключен по умолчанию
-  (небезопасен при in-flight пайплайне).
-* Включайте `rekey_interval` только в строгом lockstep-режиме
-  (ping-pong без пайплайна).
+`Session::threat_level()` агрегирует счётчики `SessionStats`:
 
-## 2.8. Рекомендации для продакшена
+| Счётчик | Инкремент на |
+|---------|--------------|
+| `aead_failures` | провал AEAD-тега |
+| `replay_attempts` | replay не-последнего seq |
+| `ack_timeouts` | таймаут ACK в `send_reliable` |
+| `bad_frames` | неверный размер/длина/ответ |
 
-1. X25519 с pinning либо Noise_XX / TLS 1.3.
-2. Per-cell монотонный nonce-counter.
-3. Принудительная in-order доставка (TCP/QUIC) или ACK-rollback для UDP.
-4. Отдельный процесс / анклав для матрицы ключей.
-5. Ротация PSK и pinning-ключей вне протокола.
-6. Сборка с `lto = true`, `codegen-units = 1` (уже в `[profile.release]`).
+Уровни:
+
+| Условие | `ThreatLevel` |
+|---------|---------------|
+| всё 0 | `None` |
+| `failures ≥ 1` | `Low` |
+| `failures ≥ 3` или `ack_timeouts ≥ 1` | `Medium` |
+| `failures ≥ 10` или `ack_timeouts ≥ 3` | `High` |
+
+**Интерпретация.** `Low` — шум или единичная попытка. `Medium` — активный
+зонд; включите детальный лог. `High` — вероятный MITM/DoS; рвите сессию,
+эскалируйте.
+
+## 2.7. Zeroize
+
+* `SpatialMatrix::drop` — все ячейки.
+* `Session::drop` — `hidden_seed`, `ack_key`, сброс счётчиков.
+* `DerivedState::drop` — `hidden_seed`.
+* Plaintext-буфер — `Zeroizing`.
+* `NoiseIdentity::secret` — `Zeroizing<[u8; 32]>`.
+
+## 2.8. Constant-time
+
+Арифметика координат — `i32` с `rem_euclid`. Тег Poly1305 и ACK-HMAC
+проверяются `subtle::ConstantTimeEq`.
+
+## 2.9. Rekey
+
+* `Session::rekey()` детерминирован от `(hidden_seed, epoch)`.
+* `DEFAULT_REKEY_INTERVAL = 0` — авто-rekey выключен по умолчанию.
+* При `reliable` используйте `rekey_interval = 0` (иначе триггер может
+  сработать несинхронно с ACK-циклом).

@@ -79,7 +79,7 @@ pub struct DerivedState {
 }
 
 impl DerivedState {
-    fn derive(shared: &[u8; 32], psk: Option<&[u8; 32]>) -> Result<Self, HandshakeError> {
+    pub(crate) fn derive(shared: &[u8; 32], psk: Option<&[u8; 32]>) -> Result<Self, HandshakeError> {
         let hk = Hkdf::<Sha256>::new(Some(b"spatial-aead-v2-salt"), shared);
 
         let mut master = Zeroizing::new([0u8; KEY_SIZE]);

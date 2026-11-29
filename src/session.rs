@@ -3,12 +3,19 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Key, Nonce,
 };
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::handshake::DerivedState;
+use crate::heuristics::{
+    ThreatLevel, ACK_TIMEOUT_HIGH, ACK_TIMEOUT_MEDIUM, FAILURES_HIGH, FAILURES_LOW,
+    FAILURES_MEDIUM,
+};
 use crate::matrix::{Coord, Direction, SpatialMatrix, KEY_SIZE};
+use crate::transport::TransportError;
 
 pub const PLAINTEXT_FRAME_SIZE: usize = 256;
 pub const MAX_MSG_LEN: usize = 248;
@@ -17,6 +24,8 @@ pub const TAG_SIZE: usize = 16;
 pub const SEQ_SIZE: usize = 8;
 pub const CIPHERTEXT_FRAME_SIZE: usize = PLAINTEXT_FRAME_SIZE + TAG_SIZE;
 pub const FULL_FRAME_SIZE: usize = SEQ_SIZE + NONCE_SIZE + CIPHERTEXT_FRAME_SIZE;
+pub const ACK_TAG_LEN: usize = 16;
+pub const ACK_LEN: usize = SEQ_SIZE + ACK_TAG_LEN;
 
 /// Авто-rekey по умолчанию **отключён**: при наличии in-flight сообщений
 /// счётчики `sent + received` на сторонах расходятся и триггер срабатывает
@@ -24,6 +33,8 @@ pub const FULL_FRAME_SIZE: usize = SEQ_SIZE + NONCE_SIZE + CIPHERTEXT_FRAME_SIZE
 /// пайплайна) либо вызывайте `Session::rekey()` вручную в безопасной точке.
 pub const DEFAULT_REKEY_INTERVAL: u64 = 0;
 const REPLAY_WINDOW_BITS: usize = 64;
+
+type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -41,6 +52,10 @@ pub enum SessionError {
     Rekey,
     #[error("OS randomness unavailable")]
     Rng,
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+    #[error("reliable send: too many retries")]
+    TooManyRetries,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -49,6 +64,26 @@ pub struct SessionStats {
     pub received: u64,
     pub rekeys: u64,
     pub epoch: u64,
+    pub aead_failures: u64,
+    pub replay_attempts: u64,
+    pub ack_timeouts: u64,
+    pub bad_frames: u64,
+}
+
+impl SessionStats {
+    pub fn threat_level(&self) -> ThreatLevel {
+        let failures =
+            self.aead_failures + self.replay_attempts + self.bad_frames;
+        if self.ack_timeouts >= ACK_TIMEOUT_HIGH || failures >= FAILURES_HIGH {
+            ThreatLevel::High
+        } else if self.ack_timeouts >= ACK_TIMEOUT_MEDIUM || failures >= FAILURES_MEDIUM {
+            ThreatLevel::Medium
+        } else if failures >= FAILURES_LOW {
+            ThreatLevel::Low
+        } else {
+            ThreatLevel::None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -77,8 +112,6 @@ impl ReplayWindow {
         Self { last: 0, bits: 0 }
     }
 
-    /// `true`, если пакет можно принять (новый или in-window невиденный).
-    /// `diff >= window` — reject, а не accept.
     fn precheck(&self, seq: u64) -> bool {
         if seq > self.last {
             return true;
@@ -116,11 +149,13 @@ pub struct Session {
     matrix: SpatialMatrix,
     coord: Coord,
     hidden_seed: Zeroizing<[u8; 32]>,
+    ack_key: Zeroizing<[u8; 32]>,
     epoch: u64,
-    send_counter: u64,
+    pub(crate) send_counter: u64,
     total: u64,
     replay: ReplayWindow,
-    stats: SessionStats,
+    pub(crate) last_decrypted_seq: Option<u64>,
+    pub(crate) stats: SessionStats,
 }
 
 impl Session {
@@ -130,15 +165,18 @@ impl Session {
 
     pub fn with_config(state: DerivedState, config: SessionConfig) -> Self {
         let (matrix, coord, hidden_seed) = state.into_parts();
+        let ack_key = Zeroizing::new(derive_ack_key(&hidden_seed[..], 0));
         Self {
             config,
             matrix,
             coord,
             hidden_seed,
+            ack_key,
             epoch: 0,
             send_counter: 0,
             total: 0,
             replay: ReplayWindow::new(),
+            last_decrypted_seq: None,
             stats: SessionStats::default(),
         }
     }
@@ -153,6 +191,39 @@ impl Session {
 
     pub fn stats(&self) -> SessionStats {
         SessionStats { epoch: self.epoch, ..self.stats }
+    }
+
+    pub fn threat_level(&self) -> ThreatLevel {
+        self.stats.threat_level()
+    }
+
+    pub(crate) fn last_received_seq(&self) -> Option<u64> {
+        self.last_decrypted_seq
+    }
+
+    pub(crate) fn make_ack(&self, seq: u64) -> Vec<u8> {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.ack_key[..])
+            .expect("32-byte key is valid for HMAC-SHA256");
+        mac.update(&seq.to_be_bytes());
+        let tag = mac.finalize().into_bytes();
+        let mut out = Vec::with_capacity(ACK_LEN);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(&tag[..ACK_TAG_LEN]);
+        out
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn verify_ack(&self, ack: &[u8]) -> Option<u64> {
+        if ack.len() != ACK_LEN {
+            return None;
+        }
+        let seq = u64::from_be_bytes(ack[..SEQ_SIZE].try_into().ok()?);
+        let expected = self.make_ack(seq);
+        if bool::from(expected.ct_eq(ack)) {
+            Some(seq)
+        } else {
+            None
+        }
     }
 
     fn hidden_pos(&self, seq: u64, len: usize) -> usize {
@@ -195,10 +266,12 @@ impl Session {
         self.matrix = SpatialMatrix::expand(&master[..]);
         self.coord = Coord::new(coord_bytes[0], coord_bytes[1], coord_bytes[2]);
         self.hidden_seed = seed;
+        self.ack_key = Zeroizing::new(derive_ack_key(&self.hidden_seed[..], self.epoch.wrapping_add(1)));
         self.epoch = self.epoch.wrapping_add(1);
         self.send_counter = 0;
         self.total = 0;
         self.replay.reset();
+        self.last_decrypted_seq = None;
         self.stats.rekeys += 1;
         Ok(())
     }
@@ -250,6 +323,7 @@ impl Session {
         self.maybe_rekey()?;
 
         if frame.len() != FULL_FRAME_SIZE {
+            self.stats.bad_frames += 1;
             return Err(SessionError::BadFrameSize(frame.len(), FULL_FRAME_SIZE));
         }
 
@@ -258,6 +332,9 @@ impl Session {
         let seq = u64::from_be_bytes(seq_bytes);
 
         if !self.replay.precheck(seq) {
+            if Some(seq) != self.last_decrypted_seq {
+                self.stats.replay_attempts += 1;
+            }
             return Err(SessionError::Replay(seq));
         }
 
@@ -267,21 +344,25 @@ impl Session {
         let key_bytes = *self.matrix.get(self.coord);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
 
-        let pt = Zeroizing::new(
-            cipher
-                .decrypt(
-                    Nonce::from_slice(nonce_bytes),
-                    Payload { msg: ct, aad: &seq_bytes },
-                )
-                .map_err(|_| SessionError::Aead)?,
-        );
+        let pt = match cipher.decrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload { msg: ct, aad: &seq_bytes },
+        ) {
+            Ok(p) => Zeroizing::new(p),
+            Err(_) => {
+                self.stats.aead_failures += 1;
+                return Err(SessionError::Aead);
+            }
+        };
 
         if pt.len() != PLAINTEXT_FRAME_SIZE {
+            self.stats.bad_frames += 1;
             return Err(SessionError::Aead);
         }
 
         let len = u16::from_be_bytes([pt[0], pt[1]]) as usize;
         if len > self.config.max_msg_len {
+            self.stats.bad_frames += 1;
             return Err(SessionError::InvalidLength(len));
         }
 
@@ -290,6 +371,7 @@ impl Session {
         let msg = pt[2..2 + len].to_vec();
 
         self.replay.commit(seq);
+        self.last_decrypted_seq = Some(seq);
         self.coord.step(Direction::from_byte(offset_byte));
         self.total += 1;
         self.stats.received += 1;
@@ -297,14 +379,22 @@ impl Session {
     }
 }
 
+fn derive_ack_key(hidden_seed: &[u8], epoch: u64) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(hidden_seed), b"spatial-ack-v1");
+    let mut out = [0u8; 32];
+    hk.expand(&epoch.to_be_bytes(), &mut out)
+        .expect("32 bytes fits HKDF");
+    out
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
-        // hidden_seed: Zeroizing сам обнулит; явно для читаемости.
         self.hidden_seed.fill(0);
+        self.ack_key.fill(0);
         self.send_counter = 0;
         self.total = 0;
         self.replay.reset();
-        // matrix: SpatialMatrix::Drop zeroize'ит все ячейки.
+        self.last_decrypted_seq = None;
     }
 }
 
@@ -358,9 +448,6 @@ mod tests {
 
     #[test]
     fn in_window_but_chain_mismatch_fails_at_aead() {
-        // a обработал 0..2 (last=2, coord на шаге 3). frames[6] в окне (6 > 2),
-        // но ключ цепочки на шаге 6; разница 3 (нечётная) гарантирует mismatch.
-        // Провал AEAD не портит состояние — последующие кадры идут по порядку.
         let (mut a, mut b) = pair();
         let frames: Vec<_> = (0..7).map(|_| b.encrypt(b"x").unwrap()).collect();
         for f in &frames[..3] {
@@ -452,5 +539,16 @@ mod tests {
         assert_eq!(sa.decrypt(&f).unwrap(), b"post");
         assert_eq!(sa.epoch(), 1);
         assert_eq!(sb.epoch(), 1);
+    }
+
+    #[test]
+    fn threat_level_rises_on_aead_failures() {
+        let (mut a, mut b) = pair();
+        let f = b.encrypt(b"ping").unwrap();
+        assert_eq!(a.threat_level(), ThreatLevel::None);
+        let mut tampered = f.clone();
+        tampered[0] ^= 0xFF;
+        let _ = a.decrypt(&tampered);
+        assert_eq!(a.threat_level(), ThreatLevel::Low);
     }
 }
